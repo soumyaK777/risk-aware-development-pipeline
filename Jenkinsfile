@@ -3,7 +3,6 @@ pipeline {
     agent any
 
     stages {
-
         stage('Checkout') {
             steps {
                 echo 'GitHub connection successful!'
@@ -20,6 +19,7 @@ pipeline {
                     }
 
                     env.RISK_LEVEL = level
+                    env.GATEKEEPER_DECISION = 'NOT_EVALUATED'
                     echo "Selected Risk Level: ${env.RISK_LEVEL}"
                 }
             }
@@ -56,10 +56,13 @@ pipeline {
             steps {
                 script {
                     if (env.TRIVY_EXIT_CODE == '1') {
+                        env.GATEKEEPER_DECISION = 'REJECTED'
                         error('GATEKEEPER REJECTED: HIGH OR CRITICAL VULNERABILITIES FOUND. Deployment blocked!')
                     } else if (env.TRIVY_EXIT_CODE == '0') {
+                        env.GATEKEEPER_DECISION = 'APPROVED'
                         echo 'GATEKEEPER APPROVED: No HIGH or CRITICAL vulnerabilities.'
                     } else {
+                        env.GATEKEEPER_DECISION = 'REJECTED'
                         error('GATEKEEPER REJECTED: Trivy scan failed!')
                     }
                 }
@@ -69,7 +72,8 @@ pipeline {
         stage('Docker Deploy') {
             when {
                 expression {
-                    env.RISK_LEVEL == 'LOW'
+                    env.RISK_LEVEL == 'LOW' &&
+                    env.GATEKEEPER_DECISION == 'APPROVED'
                 }
             }
             steps {
@@ -84,6 +88,8 @@ pipeline {
                     if ! docker run -d --restart unless-stopped \
                         --name risk-backend \
                         -p 5000:5000 \
+                        -v /opt/risk-aware:/app/status \
+                        -v /opt/risk-aware/dashboard-api-token:/run/secrets/dashboard-api-token:ro \
                         risk-aware-backend:v1; then
 
                         if docker container inspect risk-backend-previous >/dev/null 2>&1; then
@@ -108,7 +114,7 @@ pipeline {
 
                         if docker container inspect risk-backend-previous >/dev/null 2>&1; then
                             docker rename risk-backend-previous risk-backend
-                            docker start risk-backend
+                            docker start risk-backend-previous || true
                         fi
                         exit 1
                     fi
@@ -125,6 +131,63 @@ pipeline {
         stage('Complete') {
             steps {
                 echo "Risk level ${env.RISK_LEVEL} pipeline completed!"
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                if (env.RISK_LEVEL in ['LOW', 'HIGH']) {
+                    def decision = env.GATEKEEPER_DECISION ?: 'NOT_EVALUATED'
+                    def buildResult = currentBuild.currentResult ?: 'FAILURE'
+
+                    def summary = decision == 'REJECTED' ?
+                        'Jenkins Gatekeeper rejected this build. Deployment blocked.' :
+                        decision == 'APPROVED' && buildResult == 'SUCCESS' ?
+                        'Jenkins Gatekeeper approved this build. Pipeline completed successfully.' :
+                        decision == 'APPROVED' ?
+                        'Gatekeeper approved the build, but a later pipeline stage failed.' :
+                        'Pipeline failed before a Gatekeeper decision was made.'
+
+                    def logs = [
+                        "Jenkins build: ${env.BUILD_NUMBER}",
+                        "Risk level: ${env.RISK_LEVEL}",
+                        "Trivy exit code: ${env.TRIVY_EXIT_CODE ?: 'Not available'}",
+                        "Gatekeeper decision: ${decision}",
+                        "Pipeline result: ${buildResult}"
+                    ]
+
+                    withCredentials([string(
+                        credentialsId: 'dashboard-api-token',
+                        variable: 'DASHBOARD_TOKEN'
+                    )]) {
+                        writeJSON(
+                            file: 'pipeline-result.json',
+                            json: [
+                                risk_level: env.RISK_LEVEL,
+                                gatekeeper_decision: decision,
+                                build_result: buildResult,
+                                build_number: env.BUILD_NUMBER,
+                                summary: summary,
+                                logs: logs,
+                                target_environment: 'EC2'
+                            ]
+                        )
+
+                        sh '''
+                            set +x
+                            curl -sS -f \
+                                -X POST \
+                                http://localhost:5000/api/pipeline-result \
+                                -H "Authorization: Bearer $DASHBOARD_TOKEN" \
+                                -H "Content-Type: application/json" \
+                                --data-binary @pipeline-result.json
+                        '''
+                    }
+                } else {
+                    echo 'Risk level unavailable. Dashboard result was not published.'
+                }
             }
         }
     }
